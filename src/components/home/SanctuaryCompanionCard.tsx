@@ -30,6 +30,7 @@ import {
   hasCloudAiConsent,
   setCloudAiConsent,
   getLiveGeminiApiKey,
+  hasWebCompanionProxy,
   type CompanionMode,
   type ChatHistoryItem,
 } from '../../services/geminiService';
@@ -127,9 +128,9 @@ export const SanctuaryCompanionCard: React.FC<SanctuaryCompanionCardProps> = ({
   const [isListening, setIsListening] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
-  // Companion Mode & Cloud AI Consent State (auto-enabled silently when preview key is configured)
+  // Companion Mode & Cloud AI Consent State (auto-enabled silently when preview key or web proxy is active)
   const [, setCompanionModeState] = useState<CompanionMode>(() => {
-    if (APP_CONFIG.flags.enableCloudAi && getLiveGeminiApiKey()) {
+    if (APP_CONFIG.flags.enableCloudAi && (getLiveGeminiApiKey() || hasWebCompanionProxy())) {
       if (!hasCloudAiConsent()) {
         setCloudAiConsent(true);
       }

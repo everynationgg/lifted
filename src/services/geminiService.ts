@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type { MoodId, AiRecommendation } from '../types';
 import { generateCompassionateGuidance, isCrisisCheck } from './aiGuide';
 import { networkService } from './networkService';
@@ -181,12 +182,21 @@ export function getLiveGeminiApiKey(): string {
 }
 
 /**
+ * Returns true when running in a hosted web/PWA browser where /api/companion proxy is available.
+ */
+export function hasWebCompanionProxy(): boolean {
+  if (APP_CONFIG.isTest || !APP_CONFIG.flags.enableCloudAi) return false;
+  if (typeof window === 'undefined') return false;
+  return !Capacitor.isNativePlatform() && window.location.protocol.startsWith('http');
+}
+
+/**
  * Check if Cloud AI is currently eligible to be called
  */
 export function isCloudAiAvailable(): boolean {
   const isEligible =
     supabaseAuthService.getAccountState() === 'AUTHENTICATED' ||
-    (APP_CONFIG.flags.enableCloudAi && Boolean(getLiveGeminiApiKey()));
+    (APP_CONFIG.flags.enableCloudAi && (Boolean(getLiveGeminiApiKey()) || hasWebCompanionProxy()));
 
   return (
     getCompanionMode() === 'cloud' &&
@@ -686,6 +696,56 @@ async function callDirectGeminiApi(
 }
 
 /**
+ * Web/PWA proxy invocation via /api/companion (keeps GEMINI_API_KEY secret on Vercel server).
+ */
+async function callWebProxyCompanion(
+  history: ChatHistoryItem[],
+  currentText: string,
+  moods: MoodId[],
+  turnCount: number
+): Promise<{ text: string; isAiGenerated: boolean; isCrisis: boolean; shouldShowResources: boolean }> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const res = await fetch('/api/companion', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: currentText,
+        history: history.slice(-6),
+        moods,
+        clientTurn: turnCount,
+      }),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      throw new Error(`Proxy error (${res.status})`);
+    }
+
+    const json = await res.json();
+    if (!json?.text) {
+      throw new Error('Empty response from proxy');
+    }
+
+    return {
+      text: String(json.text),
+      isAiGenerated: Boolean(json.isAiGenerated),
+      isCrisis: Boolean(json.isCrisis),
+      shouldShowResources: Boolean(json.shouldShowResources) || turnCount >= 2,
+    };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    throw err;
+  }
+}
+
+/**
  * Send a companion message with multi-turn conversation memory.
  * Preserves zero-latency, trauma-informed offline companion as default.
  * Authenticated users with explicit consent can optionally use the server-side Cloud AI Gateway.
@@ -736,18 +796,20 @@ export async function sendCompanionMessage(
     lower.includes('exercise');
   const shouldRevealResources = turnCount >= 2 || userRequestedResources;
 
-  // 2. Check if Cloud AI Gateway or Direct Gemini API is active
+  // 2. Check if Cloud AI Gateway, Web Proxy, or Direct Gemini API is active
   const hasDirectPreviewKey = APP_CONFIG.flags.enableCloudAi && Boolean(getLiveGeminiApiKey());
-  const canUseCloudAi = isCloudAiAvailable() || (hasDirectPreviewKey && getCompanionMode() === 'cloud');
+  const useWebProxy = hasWebCompanionProxy() && supabaseAuthService.getAccountState() !== 'AUTHENTICATED';
+  const canUseCloudAi =
+    isCloudAiAvailable() || ((hasDirectPreviewKey || useWebProxy) && getCompanionMode() === 'cloud');
 
   if (canUseCloudAi) {
     try {
       let cloudRes: { text: string; isAiGenerated: boolean; isCrisis: boolean; shouldShowResources: boolean };
 
-      // When a direct preview key is configured, connect directly to Google Gemini API immediately;
-      // otherwise use the server-side gateway (used in authenticated/unit test environments).
       if (hasDirectPreviewKey) {
         cloudRes = await callDirectGeminiApi(history, currentText, moods, turnCount);
+      } else if (useWebProxy) {
+        cloudRes = await callWebProxyCompanion(history, currentText, moods, turnCount);
       } else {
         cloudRes = await callCompanionGateway(history, currentText, moods, turnCount);
       }
